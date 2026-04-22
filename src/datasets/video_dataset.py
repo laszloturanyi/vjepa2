@@ -9,11 +9,11 @@ import pathlib
 import warnings
 from logging import getLogger
 
+import av
 import numpy as np
 import pandas as pd
 import torch
 import torchvision
-from decord import cpu, VideoReader
 
 from src.datasets.utils.dataloader import (
     ConcatIndices,
@@ -168,11 +168,6 @@ class VideoDataset(torch.utils.data.Dataset):
                 )
             self.dataset_fpcs = dataset_fpcs
 
-        if VideoReader is None:
-            raise ImportError(
-                'Unable to import "decord" which is required to read videos.'
-            )
-
         # Load video paths and labels
         samples, labels = [], []
         self.num_samples_per_dataset = []
@@ -230,34 +225,16 @@ class VideoDataset(torch.utils.data.Dataset):
         return loaded_sample
 
     def get_item_video(self, index):
-        sample = self.samples[index]
-        dataset_idx, _ = self.per_dataset_indices[index]
-        frames_per_clip = self.dataset_fpcs[dataset_idx]
-
-        buffer, clip_indices = self.loadvideo_decord(
-            sample, frames_per_clip
-        )  # [T H W 3]
-        loaded_video = len(buffer) > 0
-        if not loaded_video:
-            return
-
-        # Label/annotations for video
-        label = self.labels[index]
-
-        def split_into_clips(video):
-            """Split video into a list of clips"""
-            fpc = frames_per_clip
-            nc = self.num_clips
-            return [video[i * fpc : (i + 1) * fpc] for i in range(nc)]
-
-        # Parse video into frames & apply data augmentations
-        if self.shared_transform is not None:
-            buffer = self.shared_transform(buffer)
-        buffer = split_into_clips(buffer)
-        if self.transform is not None:
-            buffer = [self.transform(clip) for clip in buffer]
-
-        return buffer, label, clip_indices
+        # The V-JEPA pretraining path (CPU-decoded buffer + CPU transforms) is
+        # not wired up after the TorchCodec migration. Collision-detection
+        # training goes through BBoxVideoDataset → read_clip_bytes → GPU decode
+        # in the collate_fn. If you need the pretraining path, re-add a
+        # CPU-decoding helper that reads frames from the bytes returned by
+        # read_clip_bytes().
+        raise NotImplementedError(
+            "VideoDataset.get_item_video is disabled after decord→TorchCodec "
+            "migration. Use BBoxVideoDataset + gpu_decode_collate_fn."
+        )
 
     def get_item_image(self, index):
         sample = self.samples[index]
@@ -286,31 +263,59 @@ class VideoDataset(torch.utils.data.Dataset):
 
         return buffer, label, clip_indices
 
-    def loadvideo_decord(self, sample, fpc):
-        """Load video content using Decord"""
+    def read_clip_bytes(self, sample, fpc):
+        """Read video bytes and compute frame indices for clip sampling.
 
+        CALLING SPEC:
+            bytes_, all_indices, clip_indices = self.read_clip_bytes(path, fpc)
+
+            Inputs:
+                sample : path to mp4 on disk
+                fpc    : frames per clip (int)
+
+            Outputs:
+                bytes_       : raw mp4 bytes, to be decoded by TorchCodec in main process
+                all_indices  : list[int] concatenated frame indices across all clips
+                clip_indices : list[np.ndarray] one int64 array per clip, len == num_clips
+                Returns (None, None, None) on any failure (missing file, bad metadata,
+                clip_len longer than video, etc).
+
+            Side effects: reads file + probes container metadata via PyAV.
+        """
         fname = sample
         if not os.path.exists(fname):
             warnings.warn(f"video path not found {fname=}")
-            return [], None
+            return None, None, None
 
         _fsize = os.path.getsize(fname)
         if _fsize > self.filter_long_videos:
             warnings.warn(f"skipping long video of size {_fsize=} (bytes)")
-            return [], None
+            return None, None, None
 
         try:
-            vr = VideoReader(fname, num_threads=-1, ctx=cpu(0))
-        except Exception:
-            return [], None
+            with av.open(fname) as container:
+                stream = container.streams.video[0]
+                avg_rate = stream.average_rate
+                video_fps = math.ceil(float(avg_rate)) if avg_rate is not None else None
+                num_frames = stream.frames
+                if not num_frames:
+                    # Some containers don't populate stream.frames; fall back to
+                    # duration * fps.
+                    dur = stream.duration
+                    tb = stream.time_base
+                    if dur is not None and tb is not None and avg_rate is not None:
+                        num_frames = int(float(dur * tb) * float(avg_rate))
+                    else:
+                        num_frames = 0
+        except Exception as e:
+            logger.warning("PyAV metadata probe failed for %s: %s", fname, e)
+            return None, None, None
 
         fstp = self.frame_step
         if self.duration is not None or self.fps is not None:
-            try:
-                video_fps = math.ceil(vr.get_avg_fps())
-            except Exception as e:
-                logger.warning(e)
-
+            if video_fps is None:
+                logger.warning("missing avg fps for %s", fname)
+                return None, None, None
             if self.duration is not None:
                 assert self.fps is None
                 fstp = int(self.duration * video_fps / fpc)
@@ -321,34 +326,23 @@ class VideoDataset(torch.utils.data.Dataset):
         assert fstp is not None and fstp > 0
         clip_len = int(fpc * fstp)
 
-        if self.filter_short_videos and len(vr) < clip_len:
-            warnings.warn(f"skipping video of length {len(vr)}")
-            return [], None
+        if self.filter_short_videos and num_frames < clip_len:
+            warnings.warn(f"skipping video of length {num_frames}")
+            return None, None, None
 
-        vr.seek(0)  # Go to start of video before sampling frames
-
-        # Partition video into equal sized segments and sample each clip
-        # from a different segment
-        partition_len = len(vr) // self.num_clips
+        partition_len = num_frames // self.num_clips
 
         all_indices, clip_indices = [], []
         for i in range(self.num_clips):
-
             if partition_len > clip_len:
-                # If partition_len > clip len, then sample a random window of
-                # clip_len frames within the segment
                 end_indx = clip_len
                 if self.random_clip_sampling:
                     end_indx = np.random.randint(clip_len, partition_len)
                 start_indx = end_indx - clip_len
                 indices = np.linspace(start_indx, end_indx, num=fpc)
                 indices = np.clip(indices, start_indx, end_indx - 1).astype(np.int64)
-                # --
                 indices = indices + i * partition_len
             else:
-                # If partition overlap not allowed and partition_len < clip_len
-                # then repeatedly append the last frame in the segment until
-                # we reach the desired clip length
                 if not self.allow_clip_overlap:
                     indices = np.linspace(0, partition_len, num=partition_len // fstp)
                     indices = np.concatenate(
@@ -358,27 +352,32 @@ class VideoDataset(torch.utils.data.Dataset):
                         )
                     )
                     indices = np.clip(indices, 0, partition_len - 1).astype(np.int64)
-                    # --
                     indices = indices + i * partition_len
-
-                # If partition overlap is allowed and partition_len < clip_len
-                # then start_indx of segment i+1 will lie within segment i
                 else:
-                    max_idx = min(clip_len, len(vr)) - 1
+                    max_idx = min(clip_len, num_frames) - 1
                     indices = np.clip(
                         np.arange(fpc) * fstp, 0, max_idx
                     ).astype(np.int64)
-                    # --
                     clip_step = 0
-                    if len(vr) > clip_len:
-                        clip_step = (len(vr) - clip_len) // (self.num_clips - 1)
+                    if num_frames > clip_len:
+                        clip_step = (num_frames - clip_len) // (self.num_clips - 1)
                     indices = indices + i * clip_step
 
-            clip_indices.append(indices)
-            all_indices.extend(list(indices))
+            # Final clamp: PyAV's frame count can be off by 1-2 for some containers;
+            # guarantee no index exceeds num_frames-1 so TorchCodec doesn't raise.
+            indices = np.clip(indices, 0, max(num_frames - 1, 0)).astype(np.int64)
 
-        buffer = vr.get_batch(all_indices).asnumpy()
-        return buffer, clip_indices
+            clip_indices.append(indices)
+            all_indices.extend(indices.tolist())
+
+        try:
+            with open(fname, "rb") as f:
+                mp4_bytes = f.read()
+        except Exception as e:
+            logger.warning("failed to read video bytes %s: %s", fname, e)
+            return None, None, None
+
+        return mp4_bytes, all_indices, clip_indices
 
     def __len__(self):
         return len(self.samples)
